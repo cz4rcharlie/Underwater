@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>终极海底世界 - 沉浸式交互体验</title>
+    <!-- MediaPipe 核心库 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000810; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; position: absolute; top: 0; left: 0; }
+        .input_video { display: none; }
+        
+        /* 加载与UI层 */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; z-index: 100;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+        }
+        #loading-panel {
+            background: rgba(0, 20, 40, 0.85); backdrop-filter: blur(10px);
+            padding: 30px 50px; border-radius: 15px; border: 1px solid rgba(0, 255, 255, 0.3);
+            text-align: center; color: white; transition: opacity 0.8s;
+        }
+        .loader {
+            width: 40px; height: 40px; border: 4px solid rgba(255,255,255,0.1);
+            border-top: 4px solid #00ffff; border-radius: 50%;
+            animation: spin 1s linear infinite; margin: 0 auto 15px auto;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        
+        #stats {
+            position: absolute; top: 15px; left: 15px;
+            color: rgba(255, 255, 255, 0.4); font-size: 12px; font-family: monospace;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="stats">FPS: <span id="fps">0</span> | Entities: <span id="count">0</span></div>
+
+    <div id="ui-layer">
+        <div id="loading-panel">
+            <div class="loader"></div>
+            <h2 style="margin:0 0 10px 0; text-shadow: 0 0 10px #00ffff;">Deep Sea World</h2>
+            <div id="loading-text">正在构建生态系统...</div>
+            <div style="font-size:12px; margin-top:10px; opacity:0.6;">请允许摄像头权限以开启手势交互</div>
+        </div>
+    </div>
+
+    <div id="canvas-container">
+        <video class="input_video"></video>
+        <canvas id="world"></canvas>
+    </div>
+
+<script>
+    /**
+     * === 全局配置 (可调整参数) ===
+     */
+    const CONFIG = {
+        fishCount: 450,         // 大幅增加鱼群密度 (从220增加到450)
+        types: {
+            neon: { count: 300, size: 8, speed: 5.5, color: [0, 255, 255], school: true },      // 速度从3.5提升到5.5
+            gold: { count: 120, size: 12, speed: 4.2, color: [255, 160, 50], school: true },      // 速度从2.5提升到4.2
+            predator: { count: 30, size: 35, speed: 3.8, color: [255, 80, 80], school: false }  // 速度从1.5提升到3.8，数量也增加
+        },
+        perceptionRadius: 85,   // 扩大感知半径，让鱼群更紧密
+        gridSize: 70,           // 优化网格尺寸以支持更多鱼
+        panicRadius: 250,       // 扩大惊吓范围
+        panicForce: 8.5,        // 增强惊吓爆发力 (从6.0提升到8.5)
+        causticSpeed: 0.005,    // 加快光纹流动 (从0.003提升到0.005)
+        waterColorTop: "#001829",
+        waterColorBottom: "#000510",
+        wiggleIntensity: 1.5,   // 增强摆动强度
+        swimFrequency: 1.3      // 增加游动频率
+    };
+
+    const canvas = document.getElementById('world');
+    const ctx = canvas.getContext('2d', { alpha: false }); // 优化性能
+    let width, height;
+    let time = 0;
+
+    // 手势数据
+    const hand = { x: -1000, y: -1000, active: false, opacity: 0 };
+    
+    // 性能统计
+    let lastTime = 0;
+    let frames = 0;
+    const fpsElem = document.getElementById('fps');
+
+    /**
+     * === 核心工具：空间哈希网格 ===
+     * 解决“大量鱼群交互”时的性能瓶颈
+     */
+    class SpatialGrid {
+        constructor(cellSize) {
+            this.cellSize = cellSize;
+            this.grid = new Map();
+        }
+        clear() { this.grid.clear(); }
+        getKey(x, y) { return `${Math.floor(x/this.cellSize)},${Math.floor(y/this.cellSize)}`; }
+        insert(fish) {
+            const key = this.getKey(fish.x, fish.y);
+            if (!this.grid.has(key)) this.grid.set(key, []);
+            this.grid.get(key).push(fish);
+        }
+        getNeighbors(fish) {
+            const neighbors = [];
+            const cx = Math.floor(fish.x / this.cellSize);
+            const cy = Math.floor(fish.y / this.cellSize);
+            for (let x = cx - 1; x <= cx + 1; x++) {
+                for (let y = cy - 1; y <= cy + 1; y++) {
+                    const key = `${x},${y}`;
+                    const cell = this.grid.get(key);
+                    if (cell) {
+                        for (let i = 0; i < cell.length; i++) {
+                            if (cell[i] !== fish) neighbors.push(cell[i]);
+                        }
+                    }
+                }
+            }
+            return neighbors;
+        }
+    }
+    const grid = new SpatialGrid(CONFIG.gridSize);
+
+    /**
+     * === 生物类：高级鱼 ===
+     * 结合了V2的精细绘制和V3的物理行为
+     */
+    class Fish {
+        constructor(typeStr) {
+            const type = CONFIG.types[typeStr];
+            this.typeStr = typeStr;
+            
+            // 物理属性
+            this.x = Math.random() * width;
+            this.y = Math.random() * height;
+            this.z = Math.random() * 0.5 + 0.5; // 深度 0.5 - 1.0 (1.0最清晰)
+            
+            const angle = Math.random() * Math.PI * 2;
+            this.vx = Math.cos(angle) * type.speed;
+            this.vy = Math.sin(angle) * type.speed;
+            this.ax = 0; this.ay = 0;
+
+            // 视觉属性
+            this.baseSize = type.size;
+            this.baseColor = type.color;
+            this.maxSpeed = type.speed;
+            this.schooling = type.school;
+            
+            // 动画属性
+            this.wiggleOffset = Math.random() * 100;
+            this.panicTimer = 0;
+        }
+
+        update(neighbors) {
+            // --- 1. 行为逻辑 (Boids) ---
+            if (this.schooling) {
+                let alignX=0, alignY=0, cohX=0, cohY=0, sepX=0, sepY=0, total=0;
+                
+                for (let other of neighbors) {
+                    // 忽略不同种类的鱼 (霓虹鱼不跟金鱼群游)
+                    if (other.typeStr !== this.typeStr) continue;
+
+                    const dx = this.x - other.x;
+                    const dy = this.y - other.y;
+                    const distSq = dx*dx + dy*dy;
+
+                    if (distSq < CONFIG.perceptionRadius * CONFIG.perceptionRadius) {
+                        alignX += other.vx; alignY += other.vy;
+                        cohX += other.x; cohY += other.y;
+                        sepX += dx / distSq; sepY += dy / distSq;
+                        total++;
+                    }
+                }
+
+                if (total > 0) {
+                    const forceMulti = this.panicTimer > 0 ? 0.15 : 1.2; // 惊恐时群聚力减弱，正常时增强
+                    
+                    // 对齐 - 增强对齐力度，让鱼群更整齐
+                    alignX /= total; alignY /= total;
+                    const am = Math.sqrt(alignX*alignX+alignY*alignY);
+                    if(am>0) { 
+                        this.ax += (alignX/am - this.vx) * 0.08 * forceMulti; // 从0.05提升到0.08
+                        this.ay += (alignY/am - this.vy) * 0.08 * forceMulti;
+                    }
+                    
+                    // 凝聚 - 增强凝聚力，让鱼群更紧密
+                    cohX /= total; cohY /= total;
+                    this.ax += (cohX - this.x) * 0.002 * forceMulti; // 从0.001提升到0.002
+                    this.ay += (cohY - this.y) * 0.002 * forceMulti;
+
+                    // 分离 - 保持适当间距
+                    this.ax += sepX * 2.5; // 从2.0提升到2.5，避免过度拥挤
+                    this.ay += sepY * 2.5;
+                }
+            }
+
+            // --- 2. 交互逻辑 (手势惊吓) - 增强效果 ---
+            if (hand.active) {
+                const dx = this.x - hand.x;
+                const dy = this.y - hand.y;
+                const distSq = dx*dx + dy*dy;
+                // 深度修正：深处的鱼不容易被吓到
+                const effectiveR = CONFIG.panicRadius * this.z;
+
+                if (distSq < effectiveR * effectiveR) {
+                    this.panicTimer = 50; // 延长惊恐持续时间 (从40提升到50)
+                    const dist = Math.sqrt(distSq);
+                    const force = (effectiveR - dist) / effectiveR;
+                    
+                    // 强力排斥 - 增强排斥力度
+                    const panicMultiplier = 3.5; // 从2.0提升到3.5
+                    this.ax += (dx / dist) * force * panicMultiplier;
+                    this.ay += (dy / dist) * force * panicMultiplier;
+                }
+            }
+
+            if (this.panicTimer > 0) this.panicTimer--;
+
+            // --- 3. 物理积分 ---
+            this.vx += this.ax;
+            this.vy += this.ay;
+
+            // 速度限制 - 提升基础速度和最小速度
+            const currentMax = (this.panicTimer > 0) ? this.maxSpeed * CONFIG.panicForce : this.maxSpeed;
+            const speed = Math.sqrt(this.vx*this.vx + this.vy*this.vy);
+            
+            if (speed > currentMax) {
+                this.vx = (this.vx / speed) * currentMax;
+                this.vy = (this.vy / speed) * currentMax;
+            } else if (speed < 1.2) { // 提高最小游动速度 (从0.5提升到1.2)
+                const boost = 1.2 / speed;
+                this.vx *= boost;
+                this.vy *= boost;
+            }
+
+            this.x += this.vx;
+            this.y += this.vy;
+            this.ax = 0; this.ay = 0;
+
+            // 边界
+            const m = 50;
+            if (this.x < -m) this.x = width + m;
+            if (this.x > width + m) this.x = -m;
+            if (this.y < -m) this.y = height + m;
+            if (this.y > height + m) this.y = -m;
+        }
+
+        draw() {
+            // 视觉计算
+            const scale = this.z * (this.baseSize / 10); 
+            // 增强摆动效果 - 更快的频率和更大的幅度
+            const baseWiggleSpeed = 0.3 * CONFIG.swimFrequency;
+            const wiggleSpeed = this.panicTimer > 0 ? 1.2 : baseWiggleSpeed;
+            const baseWiggleAmp = 0.3 * CONFIG.wiggleIntensity;
+            const wiggleAmp = this.panicTimer > 0 ? 0.8 : baseWiggleAmp;
+            const wiggle = Math.sin(time * wiggleSpeed + this.wiggleOffset) * wiggleAmp;
+            
+            // 添加额外的身体摆动 (模拟真实鱼的游动)
+            const bodySway = Math.sin(time * wiggleSpeed * 0.7 + this.wiggleOffset) * wiggleAmp * 0.5;
+            
+            // 颜色处理 (深度虚化 + 惊恐闪光)
+            let [r, g, b] = this.baseColor;
+            // 深度变暗
+            const depthDim = this.z * 0.8 + 0.2; 
+            r *= depthDim; g *= depthDim; b *= depthDim;
+            // 惊恐变白 (模拟反光)
+            if (this.panicTimer > 0) { r+=100; g+=100; b+=100; }
+            
+            const fillStyle = `rgba(${Math.floor(r)}, ${Math.floor(g)}, ${Math.floor(b)}, ${this.z})`;
+
+            ctx.save();
+            ctx.translate(this.x, this.y);
+            ctx.rotate(Math.atan2(this.vy, this.vx));
+            ctx.scale(scale, scale);
+
+            ctx.fillStyle = fillStyle;
+            
+            // --- 精细绘制鱼身 (贝塞尔曲线) - 增强动态效果 ---
+            ctx.beginPath();
+            // 头 (添加轻微摆动)
+            ctx.moveTo(8, bodySway * 0.3);
+            // 上身 (更流畅的曲线，增强摆动)
+            ctx.bezierCurveTo(4, -4 + bodySway, -2, -4 + bodySway, -6, wiggle * 3.5 + bodySway);
+            // 尾巴 (随 wiggle 大幅摆动，更动态)
+            const tailSway = wiggle * 2.5;
+            ctx.lineTo(-9 - tailSway, -3 + tailSway); // 尾尖上
+            ctx.lineTo(-8, wiggle * 3.5 + bodySway); // 尾凹
+            ctx.lineTo(-9 - tailSway, 3 + tailSway);  // 尾尖下
+            // 下身
+            ctx.lineTo(-6, wiggle * 3.5 + bodySway);
+            ctx.bezierCurveTo(-2, 4 - bodySway, 4, 4 - bodySway, 8, bodySway * 0.3);
+            ctx.fill();
+            
+            // 添加高光效果 (模拟鳞片反光)
+            if (this.z > 0.7) {
+                ctx.fillStyle = `rgba(255, 255, 255, ${0.3 * this.z})`;
+                ctx.beginPath();
+                ctx.ellipse(2, -1, 3, 1.5, Math.atan2(this.vy, this.vx), 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            // 眼睛 (只有大鱼和近处的鱼画)
+            if (this.z > 0.8 || this.typeStr === 'predator') {
+                ctx.fillStyle = 'rgba(255,255,255,0.8)';
+                ctx.beginPath(); ctx.arc(5, -1, 1.5, 0, Math.PI*2); ctx.fill();
+                ctx.fillStyle = 'black';
+                ctx.beginPath(); ctx.arc(5.5, -1, 0.5, 0, Math.PI*2); ctx.fill();
+            }
+
+            ctx.restore();
+        }
+    }
+
+    /**
+     * === 环境装饰：海草 ===
+     */
+    class Seaweed {
+        constructor(x) {
+            this.x = x;
+            this.segments = 6;
+            this.height = 100 + Math.random() * 80;
+            this.phase = Math.random() * Math.PI * 2;
+        }
+        draw(t) {
+            ctx.save();
+            ctx.strokeStyle = `rgba(0, ${100 + Math.random()*50}, 80, 0.4)`; // 暗绿
+            ctx.lineWidth = 10;
+            ctx.lineCap = 'round';
+            
+            ctx.beginPath();
+            let px = this.x;
+            let py = height;
+            ctx.moveTo(px, py);
+            
+            const segH = this.height / this.segments;
+            for(let i=0; i<this.segments; i++) {
+                // 水流摇摆逻辑
+                const offset = Math.sin(t * 0.002 + this.phase + i * 0.3) * (i * 2);
+                const nx = this.x + offset;
+                const ny = py - segH;
+                ctx.quadraticCurveTo(px, py - segH/2, nx, ny);
+                px = nx; py = ny;
+                ctx.lineWidth *= 0.85; // 逐渐变细
+            }
+            ctx.stroke();
+            ctx.restore();
+        }
+    }
+
+    /**
+     * === 系统初始化 ===
+     */
+    const entities = [];
+    const seaweeds = [];
+    let particles = [];
+
+    function init() {
+        resize();
+        window.addEventListener('resize', resize);
+
+        // 生成鱼
+        for(let i=0; i<CONFIG.types.neon.count; i++) entities.push(new Fish('neon'));
+        for(let i=0; i<CONFIG.types.gold.count; i++) entities.push(new Fish('gold'));
+        for(let i=0; i<CONFIG.types.predator.count; i++) entities.push(new Fish('predator'));
+        
+        document.getElementById('count').innerText = entities.length;
+
+        // 生成海草
+        for(let x=0; x<width; x+=40) {
+            if(Math.random()>0.4) seaweeds.push(new Seaweed(x + Math.random()*20));
+        }
+
+        // 生成海雪粒子 - 增加粒子数量以增强动态感
+        for(let i=0; i<120; i++) { // 从60增加到120
+            particles.push({
+                x: Math.random()*width, y: Math.random()*height,
+                vy: Math.random()*0.8 + 0.2, // 加快上浮速度
+                size: Math.random()*2.5 + 0.5,
+                opacity: Math.random()*0.3 + 0.1
+            });
+        }
+
+        loop();
+    }
+
+    function resize() {
+        width = canvas.width = window.innerWidth;
+        height = canvas.height = window.innerHeight;
+    }
+
+    /**
+     * === 渲染与逻辑循环 ===
+     */
+    function loop() {
+        const now = performance.now();
+        time++;
+        
+        // FPS 统计
+        if(now - lastTime >= 1000) {
+            fpsElem.innerText = frames;
+            frames = 0;
+            lastTime = now;
+        }
+        frames++;
+
+        // 1. 绘制背景 (模拟深海环境)
+        // 渐变背景
+        const grad = ctx.createLinearGradient(0, 0, 0, height);
+        grad.addColorStop(0, CONFIG.waterColorTop);
+        grad.addColorStop(1, CONFIG.waterColorBottom);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
+
+        // 2. 绘制焦散 (Caustics - 水底波纹光)
+        drawCaustics();
+
+        // 3. 绘制体积光 (God Rays - 耶稣光)
+        drawGodRays();
+
+        // 4. 绘制海草 (背景层)
+        for(let s of seaweeds) s.draw(time);
+
+        // 5. 鱼群逻辑
+        // 重建网格
+        grid.clear();
+        for(let fish of entities) grid.insert(fish);
+
+        // 深度排序 (Z-Sorting) - 关键步骤，保证遮挡关系正确
+        // 优化：只在必要时排序（每3帧排序一次以提升性能）
+        if (time % 3 === 0) {
+            entities.sort((a, b) => a.z - b.z);
+        }
+
+        // 更新并绘制每一条鱼
+        for(let fish of entities) {
+            const neighbors = grid.getNeighbors(fish);
+            fish.update(neighbors);
+            fish.draw();
+        }
+
+        // 6. 绘制海雪粒子 (前景层) - 增强动态效果
+        for(let p of particles) {
+            p.y -= p.vy;
+            if(p.y < 0) { 
+                p.y = height; 
+                p.x = Math.random()*width;
+                p.opacity = Math.random()*0.3 + 0.1; // 重置时随机透明度
+            }
+            // 使用粒子的独立透明度
+            ctx.fillStyle = `rgba(200, 240, 255, ${p.opacity || 0.15})`;
+            ctx.beginPath(); 
+            ctx.arc(p.x, p.y, p.size, 0, Math.PI*2); 
+            ctx.fill();
+        }
+
+        // 7. 手势交互特效
+        drawHandEffect();
+
+        // 8. 全屏统一色调滤镜 (增强水下感)
+        ctx.fillStyle = 'rgba(0, 20, 40, 0.2)';
+        ctx.globalCompositeOperation = 'multiply';
+        ctx.fillRect(0, 0, width, height);
+        ctx.globalCompositeOperation = 'source-over';
+
+        requestAnimationFrame(loop);
+    }
+
+    // --- 视觉特效辅助函数 ---
+
+    function drawCaustics() {
+        ctx.save();
+        ctx.globalCompositeOperation = 'overlay';
+        // 增强焦散亮度和动态感
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)'; // 从0.08提升到0.12
+        ctx.lineWidth = 2.5; // 稍微加粗
+        ctx.beginPath();
+        for(let y=0; y<height; y+=80) { // 更密集的波纹 (从100改为80)
+            // 更复杂的正弦叠加，加快流动速度
+            let offsetBase = y + time * CONFIG.causticSpeed * 200; 
+            for(let x=0; x<width; x+=25) { // 更密集 (从30改为25)
+                let off = Math.sin(x*0.015 + time*CONFIG.causticSpeed*100) * 35 + 
+                          Math.sin(x*0.035 - time*CONFIG.causticSpeed*150)*18 +
+                          Math.sin(x*0.005 + time*CONFIG.causticSpeed*50)*10; // 添加第三层波纹
+                if(x===0) ctx.moveTo(x, y+off);
+                else ctx.lineTo(x, y+off);
+            }
+        }
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    function drawGodRays() {
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        const t = time * 0.008; // 加快摆动速度 (从0.005提升到0.008)
+        const grad = ctx.createLinearGradient(width/2, -100, width/3, height);
+        grad.addColorStop(0, 'rgba(200, 255, 255, 0.22)'); // 增强亮度 (从0.15提升到0.22)
+        grad.addColorStop(0.5, 'rgba(150, 220, 255, 0.1)'); // 添加中间色
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        // 动态摆动的光束 - 增强摆动幅度
+        let tilt = Math.sin(t) * 120; // 从100增加到120
+        let tilt2 = Math.cos(t * 0.7) * 80; // 添加第二层摆动
+        ctx.moveTo(-100, -100);
+        ctx.lineTo(width+100, -100);
+        ctx.lineTo(width*0.6 + tilt + tilt2, height);
+        ctx.lineTo(width*0.1 + tilt - tilt2, height);
+        ctx.fill();
+        ctx.restore();
+    }
+
+    function drawHandEffect() {
+        if(!hand.active) {
+            hand.opacity = Math.max(hand.opacity - 0.08, 0); // 加快淡出速度
+        } else {
+            hand.opacity = Math.min(hand.opacity + 0.15, 1); // 加快显现速度
+        }
+        
+        if(hand.opacity <= 0) return;
+
+        ctx.save();
+        // 增强冲击波效果 - 多层脉冲
+        const pulse = (Math.sin(time * 0.25) + 1) / 2; // 加快脉冲频率
+        const pulse2 = (Math.sin(time * 0.15 + Math.PI) + 1) / 2; // 第二层脉冲
+        const r = CONFIG.panicRadius * (0.75 + 0.25*pulse);
+        const r2 = CONFIG.panicRadius * (0.7 + 0.3*pulse2); // 第二层半径
+        
+        // 主冲击波
+        const grad = ctx.createRadialGradient(hand.x, hand.y, 10, hand.x, hand.y, r);
+        grad.addColorStop(0, `rgba(255, 255, 255, ${0.9 * hand.opacity})`); // 增强中心亮度
+        grad.addColorStop(0.15, `rgba(0, 255, 255, ${0.5 * hand.opacity})`); // 增强中间层
+        grad.addColorStop(0.4, `rgba(100, 200, 255, ${0.2 * hand.opacity})`);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        
+        ctx.fillStyle = grad;
+        ctx.globalCompositeOperation = 'screen';
+        ctx.beginPath();
+        ctx.arc(hand.x, hand.y, r, 0, Math.PI*2);
+        ctx.fill();
+        
+        // 第二层冲击波 (外圈)
+        const grad2 = ctx.createRadialGradient(hand.x, hand.y, r*0.6, hand.x, hand.y, r2);
+        grad2.addColorStop(0, 'rgba(0, 0, 0, 0)');
+        grad2.addColorStop(0.5, `rgba(0, 200, 255, ${0.15 * hand.opacity})`);
+        grad2.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = grad2;
+        ctx.beginPath();
+        ctx.arc(hand.x, hand.y, r2, 0, Math.PI*2);
+        ctx.fill();
+        
+        // 手心亮点 - 增强发光效果
+        ctx.fillStyle = 'white';
+        ctx.shadowBlur = 20; // 从10增加到20
+        ctx.shadowColor = '#00ffff';
+        ctx.beginPath(); 
+        ctx.arc(hand.x, hand.y, 8, 0, Math.PI*2); // 从6增加到8
+        ctx.fill();
+        
+        // 添加内圈高光
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(hand.x, hand.y, 4, 0, Math.PI*2);
+        ctx.fill();
+        
+        ctx.restore();
+    }
+
+    /**
+     * === MediaPipe 初始化 ===
+     */
+    const videoElement = document.getElementsByClassName('input_video')[0];
+    const loadingPanel = document.getElementById('loading-panel');
+    const loadingText = document.getElementById('loading-text');
+
+    function onResults(results) {
+        // 首次检测到手势后，隐藏 Loading
+        if(loadingPanel.style.display !== 'none') {
+            loadingText.innerText = "系统就绪，开始探索";
+            setTimeout(() => { loadingPanel.style.opacity = 0; }, 500);
+            setTimeout(() => { loadingPanel.style.display = 'none'; }, 1300);
+        }
+
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            const lm = results.multiHandLandmarks[0][9];
+            // 平滑插值，减少抖动
+            const targetX = (1 - lm.x) * width;
+            const targetY = lm.y * height;
+            
+            if(hand.x === -1000) { hand.x = targetX; hand.y = targetY; }
+            else {
+                hand.x += (targetX - hand.x) * 0.3;
+                hand.y += (targetY - hand.y) * 0.3;
+            }
+            hand.active = true;
+        } else {
+            hand.active = false;
+        }
+    }
+
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+    hands.onResults(onResults);
+
+    const camera = new Camera(videoElement, {
+        onFrame: async () => { await hands.send({image: videoElement}); },
+        width: 640, height: 480
+    });
+    
+    // 启动
+    camera.start().then(() => init()).catch(e => {
+        loadingText.innerHTML = "摄像头启动失败<br><small>请确保使用HTTPS或Localhost</small>";
+        loadingText.style.color = "#ff5555";
+    });
+
+</script>
+</body>
+</html>
